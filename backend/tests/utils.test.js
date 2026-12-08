@@ -1,5 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const EventEmitter = require('node:events');
 const axios = require('axios');
 
 const config = require('../config');
@@ -900,6 +901,8 @@ test('extractVideoInfo 无 music.play_url 时不返回 audioUrl', () => {
 
 test('enableLightweightRequestInterception 应吞掉 abort 和 continue 的异步失败', async () => {
   const handlers = {};
+  const diagnostics = createPuppeteerDiagnostics();
+  diagnostics.gotoStartAt = Date.now() - 1000;
   const page = {
     setRequestInterception: async (enabled) => {
       assert.equal(enabled, true);
@@ -909,7 +912,7 @@ test('enableLightweightRequestInterception 应吞掉 abort 和 continue 的异�
     }
   };
 
-  await enableLightweightRequestInterception(page);
+  await enableLightweightRequestInterception(page, diagnostics);
 
   await assert.doesNotReject(() => handlers.request({
     resourceType: () => 'image',
@@ -938,6 +941,16 @@ test('enableLightweightRequestInterception 应吞掉 abort 和 continue 的异�
     },
     continue: async () => {}
   }));
+
+  await handlers.request({
+    resourceType: () => 'fetch',
+    url: () => 'https://www.douyin.com/aweme/v1/web/aweme/detail/?aweme_id=123&token=secret',
+    abort: async () => { throw new Error('detail request should not be aborted'); },
+    continue: async () => {}
+  });
+  assert.ok(diagnostics.detailRequestMs >= 0);
+  assert.ok(diagnostics.detailRequestContinueMs >= 0);
+  assert.equal(diagnostics.detailRequestHost, 'www.douyin.com');
 });
 
 test('waitForAwemeDetail 命中有效详情接口时应返回数据', async () => {
@@ -1024,6 +1037,237 @@ test('executeTask 在 DOM 加载后应接收延迟详情响应并清理监听器
     assert.equal(handlers.size, 0);
   } finally {
     clearTimeout(timer);
+    config.browserPool.postLoadDetailWaitMs = originalWait;
+  }
+});
+
+test('executeTask 主文档无响应时应跳过详情等待和页面读取', async (t) => {
+  t.mock.method(console, 'log', () => {});
+  const page = new EventEmitter();
+  page.setRequestInterception = async () => {};
+  const navigations = [];
+  page.goto = async (url) => {
+    navigations.push(url);
+    if (url !== 'about:blank') throw new Error('Navigation timeout');
+  };
+  page.evaluate = async () => ({});
+  const evaluate = t.mock.method(page, 'evaluate');
+  const setTimer = globalThis.setTimeout;
+  const wait = t.mock.method(globalThis, 'setTimeout', (callback, ms, ...args) =>
+    setTimer(callback, Math.min(ms, 20), ...args));
+
+  const url = 'https://www.douyin.com/video/123';
+  const result = await executeTask({ page, data: url });
+
+  assert.equal(result.__diagnostics.gotoError, 'Navigation timeout');
+  assert.equal(result.__diagnostics.detailApiMatched, false);
+  assert.equal(wait.mock.callCount(), 0);
+  assert.equal(evaluate.mock.callCount(), 0);
+  assert.deepEqual(navigations, [url, 'about:blank']);
+  assert.deepEqual(page.eventNames(), []);
+});
+
+test('executeTask 主文档已响应时导航超时仍应接收迟到的详情', async (t) => {
+  t.mock.method(console, 'log', () => {});
+  const page = new EventEmitter();
+  const mainFrame = {};
+  page.mainFrame = () => mainFrame;
+  page.setRequestInterception = async () => {};
+  page.evaluate = async () => {};
+  const url = 'https://www.douyin.com/video/123';
+  page.goto = async (target) => {
+    if (target !== url) return;
+
+    const documentRequest = {
+      url: () => url,
+      resourceType: () => 'document',
+      isNavigationRequest: () => true,
+      frame: () => mainFrame,
+      continue: async () => {}
+    };
+    page.emit('request', documentRequest);
+    page.emit('response', { url: documentRequest.url, request: () => documentRequest, status: () => 200 });
+    setImmediate(() => page.emit('response', {
+      url: () => 'https://www.douyin.com/aweme/v1/web/aweme/detail/',
+      request: () => null,
+      status: () => 200,
+      json: async () => ({ status_code: 0, aweme_detail: { desc: 'late detail' } })
+    }));
+    throw new Error('Navigation timeout');
+  };
+
+  const result = await executeTask({ page, data: url });
+  assert.equal(result.aweme_detail.desc, 'late detail');
+  assert.equal(result.__diagnostics.gotoError, 'Navigation timeout');
+  assert.deepEqual(page.eventNames(), []);
+});
+
+test('executeTask 页面求值卡住时应保留诊断并标记复位失败', async (t) => {
+  t.mock.method(console, 'log', () => {});
+  const originalWait = config.browserPool.postLoadDetailWaitMs;
+  const originalUserDataDir = config.douyin.userDataDir;
+  const setTimer = globalThis.setTimeout;
+  const wait = t.mock.method(globalThis, 'setTimeout', (callback, ms, ...args) =>
+    setTimer(callback, Math.min(ms, 10), ...args));
+  const page = new EventEmitter();
+  page.setRequestInterception = async () => {};
+  page.goto = async () => {};
+  page.evaluate = () => new Promise(() => {});
+  let resetFailed = false;
+  config.browserPool.postLoadDetailWaitMs = 0;
+  config.douyin.userDataDir = '';
+
+  try {
+    const result = await executeTask({
+      page,
+      data: 'https://www.douyin.com/video/123',
+      onResetFailed: () => { resetFailed = true; }
+    });
+    assert.equal(result.__diagnostics.pageMetaError, true);
+    assert.equal(resetFailed, true);
+    assert.deepEqual(wait.mock.calls.map(({ arguments: args }) => args[1]), [0, 500, 200, 500]);
+    assert.deepEqual(page.eventNames(), []);
+  } finally {
+    config.browserPool.postLoadDetailWaitMs = originalWait;
+    config.douyin.userDataDir = originalUserDataDir;
+  }
+});
+
+test('executeTask 详情请求较晚但成功时应输出页面轨迹', async (t) => {
+  let now = 10000;
+  t.mock.method(Date, 'now', () => now);
+  const log = t.mock.method(console, 'log', () => {});
+  const page = new EventEmitter();
+  const timeline = { longTasks: [{ startMs: 1200, durationMs: 350 }] };
+  page.setRequestInterception = async () => {};
+  page.evaluate = async (_, start, cutoff) => {
+    if (cutoff === undefined) return;
+    assert.equal(start, 10000);
+    assert.equal(cutoff, 13000);
+    return timeline;
+  };
+  page.goto = async (url) => {
+    if (url === 'about:blank') return;
+    now = 10500;
+    setImmediate(() => {
+      now = 13000;
+      const request = {
+        url: () => 'https://www.douyin.com/aweme/v1/web/aweme/detail/?aweme_id=123',
+        resourceType: () => 'xhr',
+        continue: async () => {}
+      };
+      page.emit('request', request);
+      now = 13200;
+      page.emit('response', {
+        url: request.url,
+        request: () => request,
+        status: () => 200,
+        json: async () => ({ status_code: 0, aweme_detail: { desc: 'delayed' } })
+      });
+    });
+  };
+
+  const result = await executeTask({ page, data: { url: 'https://www.douyin.com/video/123' } });
+  const logEntry = log.mock.calls.find(({ arguments: args }) => args[0] === 'Puppeteer slow detail network diagnostics:');
+  const evidence = JSON.parse(logEntry.arguments[1]);
+  assert.equal(result.aweme_detail.desc, 'delayed');
+  assert.equal(evidence.gotoMs, 500);
+  assert.equal(evidence.detailRequestMs, 3000);
+  assert.equal(evidence.detailMatchedMs, 3200);
+  assert.deepEqual(evidence.pageTiming, timeline);
+});
+
+test('executeTask 详情超时时记录未完成的抖音脚本和主页面导航', async (t) => {
+  const log = t.mock.method(console, 'log', () => {});
+  const originalWait = config.browserPool.postLoadDetailWaitMs;
+  config.browserPool.postLoadDetailWaitMs = 20;
+  const page = new EventEmitter();
+  const mainFrame = { url: () => 'https://www.douyin.com/video/123?token=page-secret' };
+  const trackedRequests = [];
+  page.setRequestInterception = async () => {};
+  page.mainFrame = () => mainFrame;
+  page.goto = async (url) => {
+    if (url === 'about:blank') return;
+
+    page.emit('framenavigated', mainFrame);
+    const documentRequest = {
+      resourceType: () => 'document',
+      isNavigationRequest: () => true,
+      frame: () => mainFrame,
+      url: () => 'https://www.douyin.com/video/123?token=page-secret',
+      continue: async () => {}
+    };
+    page.emit('request', documentRequest);
+    page.emit('response', {
+      url: () => documentRequest.url(),
+      request: () => documentRequest,
+      status: () => 200
+    });
+    page.emit('requestfinished', documentRequest);
+
+    for (const [path, complete] of [
+      ['/web/routes-Video-id-route.abc.js?token=script-secret', false],
+      ['/web/11024.detail.js', true]
+    ]) {
+      const request = {
+        resourceType: () => 'script',
+        url: () => `https://lf-douyin-pc-web.douyinstatic.com${path}`,
+        continue: async () => {}
+      };
+      trackedRequests.push(request);
+      page.emit('request', request);
+      page.emit('response', {
+        url: () => request.url(),
+        request: () => request,
+        status: () => 200
+      });
+      if (complete) page.emit('requestfinished', request);
+    }
+  };
+  page.evaluate = async (_, start, cutoff) => cutoff !== undefined ? {
+    navigationType: 'reload',
+    domContentLoadedMs: 5,
+    longTasks: []
+  } : ({
+    title: '',
+    cover: '',
+    description: '',
+    readyState: 'interactive',
+    stillLoadingVideo: true,
+    verificationRequired: false
+  });
+
+  try {
+    const result = await executeTask({
+      page,
+      data: { url: 'https://www.douyin.com/video/123' }
+    });
+    const diagnostics = result.__diagnostics;
+    assert.equal(diagnostics.douyinScriptRequestCount, 2);
+    assert.equal(diagnostics.douyinScriptPendingCount, 1);
+    assert.equal(diagnostics.douyinScriptRequests[0].url,
+      'https://lf-douyin-pc-web.douyinstatic.com/web/routes-Video-id-route.abc.js');
+    assert.equal(diagnostics.douyinScriptRequests[0].httpStatus, 200);
+    assert.equal(diagnostics.douyinScriptRequests[0].completedAtMs, null);
+    assert.equal(diagnostics.douyinScriptRequests[1].httpStatus, 200);
+    assert.ok(Number.isFinite(diagnostics.douyinScriptRequests[1].downloadMs));
+    assert.equal(diagnostics.douyinMainFrameNavigations.length, 1);
+    assert.equal(diagnostics.douyinMainFrameNavigations[0].url, 'https://www.douyin.com/video/123');
+    assert.equal(diagnostics.douyinDocumentRequests.length, 1);
+    assert.equal(diagnostics.douyinDocumentRequests[0].httpStatus, 200);
+    assert.ok(Number.isFinite(diagnostics.douyinDocumentRequests[0].completedAtMs));
+    assert.equal(diagnostics.documentReadyState, 'interactive');
+    assert.equal(diagnostics.documentStillLoadingVideo, true);
+    const logEntry = log.mock.calls.find(({ arguments: args }) => args[0] === 'Puppeteer page network diagnostics:');
+    const evidence = JSON.parse(logEntry.arguments[1]);
+    assert.equal(evidence.detailRequestMs, null);
+    assert.equal(evidence.pageTiming.navigationType, 'reload');
+    assert.deepEqual(evidence.scripts.videoRoute, [diagnostics.douyinScriptRequests[0]]);
+    for (const event of ['request', 'response', 'requestfinished', 'requestfailed', 'framenavigated']) {
+      assert.equal(page.listenerCount(event), 0);
+    }
+    assert.equal(trackedRequests.length, 2);
+  } finally {
     config.browserPool.postLoadDetailWaitMs = originalWait;
   }
 });
@@ -1213,6 +1457,7 @@ test('execute 应复用同一个 page worker 并清理任务级监听器', async
         for (const handler of responseHandlers) {
           void handler({
             url: () => `https://www.douyin.com/aweme/v1/web/aweme/detail/?aweme_id=${url.split('/').pop()}`,
+            request: () => null,
             status: () => 200,
             json: async () => ({
               status_code: 0,

@@ -17,6 +17,9 @@ let nextTaskId = 0;
 const DETAIL_API_PATH = '/aweme/v1/web/aweme/detail/';
 const BLOCKED_RESOURCE_TYPES = new Set(['image', 'font', 'media']);
 const MAX_RECORDED_HOSTS = 8;
+const MAX_RECORDED_SCRIPT_REQUESTS = 200;
+const MAX_LOGGED_SCRIPT_REQUESTS = 8;
+const PAGE_EVALUATION_TIMEOUT_MS = 500;
 
 // 这个模块维护一个长生命周期的浏览器进程，以及少量可复用的 Page worker。
 // 这样 Chromium 的启动成本只需要支付一次。
@@ -269,6 +272,7 @@ async function runTaskOnWorker(worker, task) {
     try {
       return await executeTask({
         page: worker.page,
+        onResetFailed: () => { worker.healthy = false; },
         data: {
           url: task.url,
           enqueuedAt: task.enqueuedAt
@@ -329,10 +333,10 @@ function isRecoverablePageError(error) {
 /**
  * 执行一个浏览器解析任务，并记录任务进入执行阶段前的排队耗时。
  *
- * @param {{page: import('puppeteer').Page, data: {url: string, enqueuedAt: number}}} context 任务上下文
+ * @param {{page: import('puppeteer').Page, data: {url: string, enqueuedAt: number}, onResetFailed?: Function}} context 任务上下文
  * @returns {Promise<any>} 解析结果
  */
-async function executeTask({ page, data }) {
+async function executeTask({ page, data, onResetFailed }) {
   // 任务会拿到当前 Page 和入队时间戳，这样就能把排队耗时和页面耗时分开统计。
   const url = typeof data === 'string' ? data : data.url;
   const enqueuedAt = typeof data === 'object' ? data.enqueuedAt : 0;
@@ -340,8 +344,10 @@ async function executeTask({ page, data }) {
   diagnostics.queueWaitMs = getQueueWaitMs(enqueuedAt);
 
   let requestCleanup = null;
+  let networkCleanup = null;
   let detailResponsePromise = null;
   let detailWaitTimer = null;
+  let skipPageEvaluation = false;
 
   const pagePrepareStartTime = Date.now();
 
@@ -355,6 +361,7 @@ async function executeTask({ page, data }) {
 
     const gotoStartTime = Date.now();
     diagnostics.gotoStartAt = gotoStartTime;
+    networkCleanup = observeDouyinPageNetwork(page, diagnostics);
     // 先注册 response 监听，再开始导航，避免错过页面启动阶段很早出现的
     // 详情响应。
     detailResponsePromise = waitForAwemeDetail(page, diagnostics);
@@ -379,7 +386,21 @@ async function executeTask({ page, data }) {
       return apiData;
     }
 
-    // 不以 DOMContentLoaded 作为数据已就绪的信号，给延迟详情请求保留有界窗口。
+    // 导航失败且主文档尚无响应时，页面还无法发起详情请求
+    skipPageEvaluation = Boolean(diagnostics.gotoError)
+      && !diagnostics.mainDocumentResponded
+      && !diagnostics.detailRequestSeenAt
+      && !diagnostics.detailApiMatched;
+    if (skipPageEvaluation) {
+      diagnostics.fallback = 'navigation_failed';
+      networkCleanup(true);
+      networkCleanup = null;
+      logPuppeteerDiagnostics(diagnostics);
+      await logDouyinNetworkEvidence(null, diagnostics, 'Puppeteer page network diagnostics:');
+      return attachDiagnostics({}, diagnostics);
+    }
+
+    // DOM 就绪或页面已有响应时，给延迟到达的详情保留等待窗口
     const delayedApiData = await Promise.race([
       detailResponsePromise,
       new Promise((resolve) => {
@@ -388,6 +409,17 @@ async function executeTask({ page, data }) {
     ]);
 
     if (delayedApiData) {
+      networkCleanup(true);
+      networkCleanup = null;
+      if (diagnostics.detailMatchedMs - diagnostics.gotoMs >= 2000) {
+        await logDouyinNetworkEvidence(page, diagnostics, 'Puppeteer slow detail network diagnostics:');
+      } else {
+        diagnostics.douyinScriptRequests = [];
+        diagnostics.douyinDocumentRequests = [];
+        diagnostics.douyinMainFrameNavigations = [];
+        diagnostics.douyinSubframeNavigations = [];
+        diagnostics.douyinPageErrors = [];
+      }
       attachDiagnostics(delayedApiData, diagnostics);
       logPuppeteerDiagnostics(diagnostics);
       return delayedApiData;
@@ -397,8 +429,11 @@ async function executeTask({ page, data }) {
     // 如果 detail 接口始终不够用，DOM 元信息兜底至少还能返回一点内容，
     // 而不是直接空着。
     const pageData = await parseFromPage(page, diagnostics);
+    networkCleanup(true);
+    networkCleanup = null;
     logPuppeteerDiagnostics(diagnostics);
-    return pageData;
+    await logDouyinNetworkEvidence(page, diagnostics, 'Puppeteer page network diagnostics:');
+    return attachDiagnostics(pageData ?? {}, diagnostics);
   } finally {
     clearTimeout(detailWaitTimer);
     // 即使任务失败，清理也必须执行，因为复用页面会持续保留状态，
@@ -411,7 +446,13 @@ async function executeTask({ page, data }) {
       await requestCleanup();
     }
 
-    await resetWorkerPage(page);
+    if (typeof networkCleanup === 'function') {
+      networkCleanup(diagnostics.fallback !== 'detail_api');
+    }
+
+    if (!(await resetWorkerPage(page, skipPageEvaluation))) {
+      onResetFailed?.();
+    }
   }
 }
 
@@ -470,6 +511,8 @@ function createPuppeteerDiagnostics() {
   return {
     detailApiMatched: false,
     detailApiValid: false,
+    detailRequestMs: 0,
+    detailRequestContinueMs: 0,
     detailHttpStatus: null,
     detailStatusCode: null,
     detailQueryKeys: [],
@@ -488,6 +531,7 @@ function createPuppeteerDiagnostics() {
     gotoMs: 0,
     pagePrepareMs: 0,
     gotoError: '',
+    mainDocumentResponded: false,
     postLoadWaitMs: config.browserPool.postLoadDetailWaitMs,
     queueWaitMs: 0,
     totalRequestCount: 0,
@@ -507,6 +551,18 @@ function createPuppeteerDiagnostics() {
     pageMetaCoverFound: false,
     pageMetaError: false,
     pageVerificationRequired: false,
+    douyinScriptRequestCount: 0,
+    douyinScriptRequestLimitReached: false,
+    douyinScriptRequests: [],
+    douyinScriptPendingCount: 0,
+    douyinDocumentRequests: [],
+    douyinDocumentRequestLimitReached: false,
+    douyinMainFrameNavigations: [],
+    douyinMainFrameNavigationLimitReached: false,
+    douyinSubframeNavigations: [],
+    douyinPageErrors: [],
+    documentReadyState: '',
+    documentStillLoadingVideo: false,
     sessionConfigured: Boolean(config.douyin.cookie || config.douyin.userDataDir),
     persistentSession: Boolean(config.douyin.userDataDir)
   };
@@ -533,6 +589,9 @@ function logPuppeteerDiagnostics(diagnostics) {
     `gotoMs=${diagnostics.gotoMs}`,
     `detailMatchedMs=${diagnostics.detailMatchedMs || 'n/a'}`,
     `detailValidMs=${diagnostics.detailValidMs || 'n/a'}`,
+    `detailRequestMs=${diagnostics.detailRequestMs || 'n/a'}`,
+    `detailRequestContinueMs=${diagnostics.detailRequestContinueMs || 'n/a'}`,
+    `detailResponseWaitMs=${diagnostics.detailWaitMs || 'n/a'}`,
     `fallback=${diagnostics.fallback}`,
     `requests=${diagnostics.totalRequestCount}`,
     `blocked=${diagnostics.blockedRequestCount}`,
@@ -541,6 +600,279 @@ function logPuppeteerDiagnostics(diagnostics) {
     `sessionConfigured=${diagnostics.sessionConfigured}`,
     `persistentSession=${diagnostics.persistentSession}`
   );
+}
+
+/**
+ * 输出慢解析的页面和网络轨迹，时间统一相对于 Puppeteer 开始导航的时刻
+ */
+async function logDouyinNetworkEvidence(page, diagnostics, label) {
+  const pageTiming = page ? await readPageTiming(page, diagnostics.gotoStartAt,
+    diagnostics.detailRequestSeenAt || Date.now()) : null;
+  const completedScripts = diagnostics.douyinScriptRequests
+    .filter((request) => request.completedAtMs !== null && !request.failure)
+    .sort((left, right) => right.downloadMs - left.downloadMs)
+    .slice(0, MAX_LOGGED_SCRIPT_REQUESTS);
+  const pendingScripts = diagnostics.douyinScriptRequests
+    .filter((request) => request.completedAtMs === null)
+    .slice(0, MAX_LOGGED_SCRIPT_REQUESTS);
+
+  console.log(label, JSON.stringify({
+    gotoMs: diagnostics.gotoMs,
+    navigationFailed: Boolean(diagnostics.gotoError),
+    detailRequestMs: diagnostics.detailRequestSeenAt ? diagnostics.detailRequestMs : null,
+    detailMatchedMs: diagnostics.detailApiMatched ? diagnostics.detailMatchedMs : null,
+    detailValidMs: diagnostics.detailApiValid ? diagnostics.detailValidMs : null,
+    pageTiming,
+    scripts: {
+      requested: diagnostics.douyinScriptRequestCount,
+      recorded: diagnostics.douyinScriptRequests.length,
+      pending: diagnostics.douyinScriptPendingCount,
+      failed: diagnostics.douyinScriptRequests.filter((request) => request.failure).length,
+      recordLimitReached: diagnostics.douyinScriptRequestLimitReached,
+      videoRoute: diagnostics.douyinScriptRequests
+        .filter((request) => /\/routes-Video-id-route(?:\.|-)/.test(request.url))
+        .slice(0, MAX_LOGGED_SCRIPT_REQUESTS),
+      slowestCompleted: completedScripts,
+      pendingRequests: pendingScripts
+    },
+    mainNavigations: diagnostics.douyinMainFrameNavigations,
+    documentRequests: diagnostics.douyinDocumentRequests,
+    documentRequestLimitReached: diagnostics.douyinDocumentRequestLimitReached,
+    subframeNavigations: diagnostics.douyinSubframeNavigations,
+    pageErrors: diagnostics.douyinPageErrors,
+    documentReadyState: diagnostics.documentReadyState,
+    documentStillLoadingVideo: diagnostics.documentStillLoadingVideo
+  }));
+}
+
+/**
+ * 读取当前主文档的浏览器计时，并限制诊断采样额外占用的时间
+ */
+async function readPageTiming(page, gotoStartAt, cutoffAt) {
+  try {
+    return await waitForPageEvaluation(() => page.evaluate((start, cutoff) => {
+      const navigation = performance.getEntriesByType('navigation')[0];
+      if (!navigation) return null;
+
+      const offset = performance.timeOrigin - start;
+      const relativeTime = (value) => value > 0 ? Math.round(offset + value) : null;
+      let longTasks = null;
+      if (PerformanceObserver.supportedEntryTypes.includes('longtask')) {
+        // 浏览器已缓冲当前文档的长任务，读取时无需提前注入脚本
+        const observer = new PerformanceObserver(() => {});
+        observer.observe({ type: 'longtask', buffered: true });
+        longTasks = observer.takeRecords()
+          .filter(({ startTime }) => performance.timeOrigin + startTime <= cutoff)
+          .slice(-12)
+          .map(({ startTime, duration }) => ({
+            startMs: Math.round(offset + startTime),
+            durationMs: Math.round(duration)
+          }));
+        observer.disconnect();
+      }
+
+      return {
+        navigationType: navigation.type,
+        documentStartMs: Math.round(offset),
+        documentRequestMs: relativeTime(navigation.requestStart),
+        documentResponseMs: relativeTime(navigation.responseStart),
+        documentResponseEndMs: relativeTime(navigation.responseEnd),
+        domContentLoadedMs: relativeTime(navigation.domContentLoadedEventEnd),
+        readyState: document.readyState,
+        longTasks
+      };
+    }, gotoStartAt, cutoffAt), 200);
+  } catch (error) {
+    return null;
+  }
+}
+
+/**
+ * 为页面求值单独计时，避免未提交的导航拖住 DOM 读取或存储清理
+ */
+async function waitForPageEvaluation(evaluate, timeoutMs = PAGE_EVALUATION_TIMEOUT_MS) {
+  let timer;
+  try {
+    return await Promise.race([
+      evaluate(),
+      new Promise((resolve) => { timer = setTimeout(resolve, timeoutMs, null); })
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// 只记录抖音静态脚本和主页面导航，超时时可以分辨脚本未完成与页面重载。
+function observeDouyinPageNetwork(page, diagnostics) {
+  const requests = new Map();
+  const documentRequests = new Map();
+  const startedAt = diagnostics.gotoStartAt;
+
+  const requestHandler = (request) => {
+    const resourceType = request.resourceType();
+    let url;
+    try {
+      url = new URL(request.url());
+    } catch (error) {
+      return;
+    }
+    if (resourceType === 'document'
+      && typeof request.isNavigationRequest === 'function'
+      && request.isNavigationRequest()
+      && typeof request.frame === 'function'
+      && request.frame() === page.mainFrame()
+      && (url.hostname === 'douyin.com' || url.hostname.endsWith('.douyin.com'))) {
+      if (diagnostics.douyinDocumentRequests.length >= 20) {
+        diagnostics.douyinDocumentRequestLimitReached = true;
+        return;
+      }
+      const record = {
+        url: `${url.origin}${url.pathname}`,
+        requestedAtMs: Date.now() - startedAt,
+        responseAtMs: null,
+        completedAtMs: null,
+        httpStatus: null,
+        failure: ''
+      };
+      diagnostics.douyinDocumentRequests.push(record);
+      documentRequests.set(request, record);
+      return;
+    }
+
+    if (resourceType !== 'script'
+      || (url.hostname !== 'douyinstatic.com' && !url.hostname.endsWith('.douyinstatic.com'))) return;
+
+    diagnostics.douyinScriptRequestCount += 1;
+    if (diagnostics.douyinScriptRequests.length >= MAX_RECORDED_SCRIPT_REQUESTS) {
+      diagnostics.douyinScriptRequestLimitReached = true;
+      return;
+    }
+
+    const record = {
+      url: `${url.origin}${url.pathname}`,
+      requestedAtMs: Date.now() - startedAt,
+      responseAtMs: null,
+      completedAtMs: null,
+      downloadMs: null,
+      totalMs: null,
+      httpStatus: null,
+      failure: ''
+    };
+    diagnostics.douyinScriptRequests.push(record);
+    requests.set(request, record);
+  };
+
+  const responseHandler = (response) => {
+    const request = response.request();
+    if (request?.isNavigationRequest?.() && request.frame() === page.mainFrame()) {
+      const status = response.status();
+      // 跳转响应之后仍需等最终文档返回，才能开始页面初始化
+      if (![301, 302, 303, 307, 308].includes(status)) {
+        diagnostics.mainDocumentResponded = true;
+      }
+    }
+    const documentRecord = documentRequests.get(request);
+    if (documentRecord) {
+      documentRecord.responseAtMs = Date.now() - startedAt;
+      documentRecord.httpStatus = response.status();
+    }
+
+    const record = requests.get(request);
+    if (record) {
+      record.responseAtMs = Date.now() - startedAt;
+      record.httpStatus = response.status();
+    }
+  };
+
+  const finishedHandler = (request) => {
+    const documentRecord = documentRequests.get(request);
+    if (documentRecord) {
+      documentRecord.completedAtMs = Date.now() - startedAt;
+    }
+
+    const record = requests.get(request);
+    if (record) {
+      record.completedAtMs = Date.now() - startedAt;
+      record.downloadMs = record.completedAtMs - record.responseAtMs;
+      record.totalMs = record.completedAtMs - record.requestedAtMs;
+    }
+  };
+
+  const failedHandler = (request) => {
+    const documentRecord = documentRequests.get(request);
+    if (documentRecord) {
+      documentRecord.completedAtMs = Date.now() - startedAt;
+      documentRecord.failure = request.failure()?.errorText || 'request_failed';
+    }
+
+    const record = requests.get(request);
+    if (record) {
+      record.completedAtMs = Date.now() - startedAt;
+      record.totalMs = record.completedAtMs - record.requestedAtMs;
+      record.failure = request.failure()?.errorText || 'request_failed';
+    }
+  };
+
+  const navigationHandler = (frame) => {
+    let url;
+    try {
+      url = new URL(frame.url());
+    } catch (error) {
+      return;
+    }
+    if (frame !== page.mainFrame()) {
+      if (['http:', 'https:'].includes(url.protocol) && diagnostics.douyinSubframeNavigations.length < 10) {
+        diagnostics.douyinSubframeNavigations.push({
+          url: `${url.origin}${url.pathname}`,
+          atMs: Date.now() - startedAt
+        });
+      }
+      return;
+    }
+    if (url.hostname !== 'douyin.com' && !url.hostname.endsWith('.douyin.com')) return;
+    if (diagnostics.douyinMainFrameNavigations.length >= 20) {
+      diagnostics.douyinMainFrameNavigationLimitReached = true;
+      return;
+    }
+    diagnostics.douyinMainFrameNavigations.push({
+      url: `${url.origin}${url.pathname}`,
+      atMs: Date.now() - startedAt
+    });
+  };
+
+  const pageErrorHandler = (error) => {
+    if (diagnostics.douyinPageErrors.length >= 10) return;
+    const message = String(error?.message || error || 'Unknown page error')
+      .replace(/https?:\/\/[^\s"'<>]+/g, '[url]')
+      .slice(0, 200);
+    diagnostics.douyinPageErrors.push({ name: error?.name || 'Error', message });
+  };
+
+  page.on('request', requestHandler);
+  page.on('response', responseHandler);
+  page.on('requestfinished', finishedHandler);
+  page.on('requestfailed', failedHandler);
+  page.on('framenavigated', navigationHandler);
+  page.on('pageerror', pageErrorHandler);
+
+  return (includePending) => {
+    diagnostics.douyinScriptPendingCount = diagnostics.douyinScriptRequests.filter(
+      (request) => request.completedAtMs === null
+    ).length;
+    if (!includePending) {
+      diagnostics.douyinScriptRequests = [];
+      diagnostics.douyinDocumentRequests = [];
+      diagnostics.douyinMainFrameNavigations = [];
+      diagnostics.douyinSubframeNavigations = [];
+      diagnostics.douyinPageErrors = [];
+    }
+    detachPageListener(page, 'request', requestHandler);
+    detachPageListener(page, 'response', responseHandler);
+    detachPageListener(page, 'requestfinished', finishedHandler);
+    detachPageListener(page, 'requestfailed', failedHandler);
+    detachPageListener(page, 'framenavigated', navigationHandler);
+    detachPageListener(page, 'pageerror', pageErrorHandler);
+  };
 }
 
 // 这里只拦截那些通常只会增加成本、却不会帮助 detail 链路的资源类型。
@@ -567,9 +899,11 @@ async function enableLightweightRequestInterception(page, diagnostics = null) {
       }
 
       if (isAwemeDetailUrl(requestUrl)) {
+        const continueStartedAt = Date.now();
         if (diagnostics) {
           diagnostics.continuedRequestCount += 1;
           diagnostics.detailRequestSeenAt = Date.now();
+          diagnostics.detailRequestMs = diagnostics.detailRequestSeenAt - diagnostics.gotoStartAt;
           diagnostics.detailRequestResourceType = resourceType;
           try {
             diagnostics.detailRequestHost = new URL(requestUrl).hostname || 'unknown';
@@ -579,6 +913,9 @@ async function enableLightweightRequestInterception(page, diagnostics = null) {
         }
 
         await request.continue();
+        if (diagnostics) {
+          diagnostics.detailRequestContinueMs = Date.now() - continueStartedAt;
+        }
         return;
       }
 
@@ -720,7 +1057,7 @@ function waitForAwemeDetail(page, diagnostics = null) {
  */
 async function parseFromPage(page, diagnostics = null) {
   try {
-    const data = await page.evaluate(() => {
+    const data = await waitForPageEvaluation(() => page.evaluate(() => {
       const getMeta = (name) => {
         const el = document.querySelector(`meta[property="${name}"], meta[name="${name}"]`);
         return el ? el.content : '';
@@ -730,6 +1067,8 @@ async function parseFromPage(page, diagnostics = null) {
         title: getMeta('og:title') || document.title,
         cover: getMeta('og:image'),
         description: getMeta('og:description'),
+        readyState: document.readyState,
+        stillLoadingVideo: (document.body?.innerText || '').includes('视频数据加载中'),
         // 验证码 iframe 是平台要求人工验证的信号，不尝试自动完成验证。
         verificationRequired: Array.from(document.querySelectorAll('iframe[src]')).some((frame) => {
           try {
@@ -740,13 +1079,18 @@ async function parseFromPage(page, diagnostics = null) {
           }
         })
       };
-    });
+    }));
 
     if (diagnostics) {
+      if (!data) {
+        diagnostics.pageMetaError = true;
+        return null;
+      }
       diagnostics.pageMetaTitleFound = Boolean(data.title);
       diagnostics.pageMetaCoverFound = Boolean(data.cover);
       diagnostics.pageVerificationRequired = Boolean(data.verificationRequired);
-      attachDiagnostics(data, diagnostics);
+      diagnostics.documentReadyState = data.readyState || '';
+      diagnostics.documentStillLoadingVideo = Boolean(data.stillLoadingVideo);
     }
 
     return data;
@@ -812,25 +1156,26 @@ function detachPageListener(page, eventName, handler) {
 }
 
 // 在任务之间重置页面；专用持久会话需要保留平台验证所依赖的存储。
-async function resetWorkerPage(page) {
+async function resetWorkerPage(page, skipStorageCleanup) {
   if (!page || isPageClosed(page)) {
-    return;
+    return false;
   }
 
+  let storageCleaned = true;
   try {
     // 默认清理存储；专用会话保留平台验证所依赖的状态。
-    await page.evaluate((preserveSession) => {
-      if (!preserveSession) {
+    if (!skipStorageCleanup && !config.douyin.userDataDir) {
+      storageCleaned = await waitForPageEvaluation(() => page.evaluate(() => {
         try {
           window.localStorage.clear();
         } catch (error) {}
         try {
           window.sessionStorage.clear();
         } catch (error) {}
-      }
-    }, Boolean(config.douyin.userDataDir));
+      })) !== null;
+    }
   } catch (error) {
-    // 页面可能已切换到不可执行上下文，忽略即可。
+    storageCleaned = false;
   }
 
   try {
@@ -840,8 +1185,9 @@ async function resetWorkerPage(page) {
       waitUntil: 'domcontentloaded',
       timeout: 3000
     });
+    return storageCleaned;
   } catch (error) {
-    // 复位失败不阻断下一个任务的重试或 worker 重建。
+    return false;
   }
 }
 

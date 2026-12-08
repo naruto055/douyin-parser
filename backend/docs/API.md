@@ -194,7 +194,7 @@ Content-Type: application/json
 
 **抖音说明**:
 
-- DOM 加载完成不代表详情已就绪。默认继续等待最多 8 秒，收到有效详情立即返回，可通过 `POST_LOAD_DETAIL_WAIT_MS` 调整。
+- DOM 加载完成后默认继续等待详情最多 8 秒，可通过 `POST_LOAD_DETAIL_WAIT_MS` 调整。导航失败时，如果主文档尚未返回最终响应且未观察到详情请求或响应，直接进入第三方兜底。页面已有响应或详情请求时，仍保留等待窗口，收到有效详情立即返回。
 - Puppeteer 和 HTTP detail 路径只有取得视频或音频地址才算成功，不会将仅含页面标题 / 封面的页面壳当作可下载结果。
 - `detailFailureReason` 可能为 `empty_response`、`login_required`、`access_denied`、`invalid_json`、`status_error` 或 `detail_missing`；详情成功时为空字符串。
 - HTTP 200 + 空正文可能是平台访问限制，不等同于视频解析成功。安全验证 / 登录要求需要在平台允许的浏览器环境中处理，服务不自动完成验证码。
