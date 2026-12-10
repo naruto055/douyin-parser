@@ -218,20 +218,10 @@ module.exports = {
   },
 
   /**
-   * HTTP detail 快速路径开关与超时配置。
-   *
-   * 作用：
-   * - 默认关闭，避免无效等待影响主解析链路。
-   * - 开启后仍保持短超时，失败后快速降级到 Puppeteer。
-   *
-   * 设计意图：
-   * - 这是一个可控的试验性快路径，不作为主链路依赖。
-   * - 只有在明确确认页面态和签名条件可用时，才建议临时打开。
+   * HTTP 详情请求默认优先，超时后回退到 Puppeteer
    */
   httpDetail: {
-    // 默认关闭，避免在生产或常规开发环境里引入额外等待。
-    enabled: process.env.HTTP_DETAIL_ENABLED === 'true',
-    // 保持短超时，让失败尽快回落到 Puppeteer，不阻塞主解析流程。
+    enabled: process.env.HTTP_DETAIL_ENABLED !== 'false',
     timeoutMs: Number(process.env.HTTP_DETAIL_TIMEOUT_MS || 800)
   },
 

@@ -1293,7 +1293,28 @@ async function close() {
   return closingPromise;
 }
 
+/**
+ * 从专用浏览器会话读取适用于目标地址的 Cookie 请求头
+ * @param {string} url 抖音详情请求地址
+ * @returns {Promise<string>} Cookie 请求头
+ */
+async function getSessionCookieHeader(url) {
+  const worker = workerStates.find(({ page }) => !isPageClosed(page));
+  if (!config.douyin.userDataDir || !worker) return '';
+
+  const session = await worker.page.target().createCDPSession();
+  try {
+    // 由 Chromium 按域名、路径和有效期筛选，包括 HttpOnly Cookie
+    const { cookies } = await session.send('Network.getCookies', { urls: [url] });
+    return cookies.filter(({ partitionKey }) => !partitionKey)
+      .map(({ name, value }) => `${name}=${value}`).join('; ');
+  } finally {
+    await session.detach().catch(() => null);
+  }
+}
+
 module.exports = {
+  getSessionCookieHeader,
   launchBrowser,
   configureUserAgent,
   initCluster,

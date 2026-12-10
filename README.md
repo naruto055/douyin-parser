@@ -59,7 +59,7 @@ pnpm start
 
 #### 初始化抖音浏览器会话（可选）
 
-`pnpm douyin:session` 会打开可视浏览器，供你手动完成抖音安全验证或登录，并将 Cookie、本地存储等保存到专用目录。后端解析时复用该目录中的会话；命令不会主动提取或导出账号资料。
+`pnpm douyin:session` 会打开可视浏览器，供你手动完成抖音安全验证或登录，并将 Cookie、本地存储等保存到专用目录。后端优先从专用会话读取抖音详情地址适用的 Cookie，Puppeteer 也复用该会话。Cookie 保存在浏览器专用目录中。
 
 需要初始化会话时，先停止后端服务，确认 `backend/.env` 中已配置以下参数，完整示例见 [backend/.env.example](./backend/.env.example)：
 
@@ -82,7 +82,7 @@ DOUYIN_BROWSER_EXECUTABLE_PATH=
 pnpm douyin:session
 ```
 
-在打开的浏览器中完成验证或登录，确认视频能播放后关闭整个浏览器，待终端提示会话浏览器已关闭，再执行 `pnpm start`。此命令需要可用的图形显示环境，始终打开可视浏览器，不受 `DOUYIN_BROWSER_HEADLESS` 配置影响。
+在打开的浏览器中手动登录。命令检测到登录会话后会自动关闭浏览器，提示会话已保存并退出。终端返回提示符后，执行 `pnpm start`。此命令需要可用的图形显示环境，始终打开可视浏览器，不受 `DOUYIN_BROWSER_HEADLESS` 配置影响。
 
 初始化命令与后端服务应使用同一个会话目录，并避免同时占用它。相对路径基于命令启动目录，也可使用绝对路径（如 `/home/用户名/.douyin-parser/browser-session`）；更换目录后需要迁移原会话数据或重新初始化。会话过期或再次出现验证提示时，可重复上述步骤。会话目录和真实 Cookie 包含登录凭据，不要提交到 Git。
 
@@ -204,7 +204,7 @@ VITE_PUBLIC_DOWNLOAD_BASE_URL=https://api.example.com
 
 ## 当前范围与限制
 
-- 抖音主解析链路为 Puppeteer，失败后回退第三方 API；可选的 HTTP detail 快速路径默认关闭。
+- 抖音解析默认先通过 `douyinClient` 请求作品详情，失败后依次回退到 Puppeteer 和第三方 API。
 - B 站支持未登录即可访问的普通公开视频和 `b23.tv` 短链接，默认解析第 1 P；视频下载需要同时取得可用音视频流。
 - 下载接口接收抖音 / B 站页面链接，不接收直接媒体文件链接。
 - 抖音独立音频可能是作品音乐 / BGM，并不保证包含视频中的全部原声；B 站音频通常保留源流格式 `.m4a`。

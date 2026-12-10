@@ -1,5 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const path = require('node:path');
 const EventEmitter = require('node:events');
 const axios = require('axios');
 
@@ -136,6 +137,84 @@ test('normalizeParseResult 应保留 Puppeteer 富字段并规范化基础类型
   assert.equal(result.puppeteerDiagnostics, diagnostics);
 });
 
+test('douyinClient 按字符串传递作品 ID 并返回原始详情', async (t) => {
+  const { getVideoDetail } = require('../utils/douyinClient');
+  const awemeId = '7716863873424313636';
+  const detail = { aweme_id: awemeId, desc: '原始详情' };
+  const get = t.mock.method(axios, 'get', async (url) => {
+    assert.equal(new URL(url).searchParams.get('aweme_id'), awemeId);
+    return { data: { status_code: 0, aweme_detail: detail } };
+  });
+
+  await assert.rejects(getVideoDetail(Number(awemeId)), /作品 ID/);
+  assert.equal(await getVideoDetail(awemeId), detail);
+  assert.equal(get.mock.callCount(), 1);
+});
+
+test('作品详情优先使用专用会话 Cookie，读取失败时可匿名请求', async (t) => {
+  const { getVideoDetail } = require('../utils/douyinClient');
+  const original = config.douyin;
+  config.douyin = { ...original, userDataDir: 'test-session', cookie: '' };
+  const readCookie = t.mock.method(browserPool, 'getSessionCookieHeader', async () => 'sessionid=test');
+  const get = t.mock.method(axios, 'get', async () => ({ data: { status_code: 0, aweme_detail: {} } }));
+  try {
+    await getVideoDetail('123');
+    const [url, options] = get.mock.calls[0].arguments;
+    assert.equal(new URL(url).origin, 'https://www.douyin.com');
+    assert.equal(readCookie.mock.calls[0].arguments[0], url);
+    assert.equal(options.headers.Cookie, 'sessionid=test');
+    assert.equal(options.maxRedirects, 0);
+
+    readCookie.mock.mockImplementation(async () => { throw new Error('会话不可用'); });
+    await getVideoDetail('123');
+    assert.equal(get.mock.calls[1].arguments[1].headers.Cookie, undefined);
+  } finally {
+    config.douyin = original;
+  }
+});
+
+test('作品详情日志保留诊断字段并排除会话凭据和原始响应', async (t) => {
+  const { getVideoDetail } = require('../utils/douyinClient');
+  const original = config.douyin;
+  config.douyin = { ...original, userDataDir: '', cookie: 'sessionid=secret-session; UIFID_TEMP=secret-uifid' };
+  const log = t.mock.method(console, 'log', () => {});
+  const detail = { desc: 'private-response-body' };
+  const get = t.mock.method(axios, 'get', async () => ({
+    status: 200, data: { status_code: 0, aweme_detail: detail }
+  }));
+  try {
+    assert.equal(await getVideoDetail('123'), detail);
+    const [request, response] = log.mock.calls.map(({ arguments: args }) => args[1]);
+    assert.equal(request.awemeId, '123');
+    assert.equal(request.cookieSource, 'configured');
+    assert.equal(request.signed, true);
+    assert.equal(response.httpStatus, 200);
+    assert.equal(response.upstreamStatus, 0);
+    assert.equal(response.hasDetail, true);
+    const logged = JSON.stringify(log.mock.calls.map(({ arguments: args }) => args));
+    assert.doesNotMatch(logged, /secret-session|secret-uifid|private-response-body|x-secsdk-web-signature/);
+    assert.ok(!logged.includes(get.mock.calls[0].arguments[0]));
+  } finally {
+    config.douyin = original;
+  }
+});
+
+test('作品详情网页签名请求同时携带 uifid 参数和请求头', async (t) => {
+  const { getVideoDetail } = require('../utils/douyinClient');
+  const original = config.douyin;
+  config.douyin = { ...original, userDataDir: '', cookie: 'UIFID_TEMP=uifid-test; s_v_web_id=verify-test' };
+  const get = t.mock.method(axios, 'get', async () => ({ data: { status_code: 0, aweme_detail: {} } }));
+  try {
+    await getVideoDetail('123');
+    const [url, options] = get.mock.calls[0].arguments;
+    assert.equal(new URL(url).searchParams.get('uifid'), 'uifid-test');
+    assert.match(url, /x-secsdk-web-signature=/);
+    assert.equal(options.headers.uifid, 'uifid-test');
+  } finally {
+    config.douyin = original;
+  }
+});
+
 test('parse 应在 HTTP 详情接口成功时跳过 Puppeteer 并返回统一模型', async () => {
   const originalGet = axios.get;
   const originalExecute = browserPool.execute;
@@ -150,7 +229,6 @@ test('parse 应在 HTTP 详情接口成功时跳过 Puppeteer 并返回统一模
     httpCalled = true;
     assert.match(url, /aweme_id=1234567890/);
     assert.equal(options.timeout, 2500);
-    assert.equal(options.headers.Cookie, undefined);
     assert.equal(url.includes('a_bogus='), false);
 
     return {
@@ -1411,7 +1489,7 @@ test('launchBrowser 会话初始化与服务应共用目录和可执行文件，
     await browserPool.launchBrowser();
     assert.deepEqual(calls.map((call) => call.headless), ['new', false, false]);
     for (const options of calls) {
-      assert.equal(options.userDataDir, '/tmp/douyin-test-session');
+      assert.equal(options.userDataDir, path.resolve('/tmp/douyin-test-session'));
       assert.equal(options.executablePath, '/tmp/test-chrome');
     }
   } finally {

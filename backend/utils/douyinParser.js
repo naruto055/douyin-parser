@@ -1,107 +1,15 @@
-const axios = require('axios');
 const browserPool = require('./browserPool');
-const cache = require('./cache');
 const config = require('../config');
 const thirdPartyAPI = require('./thirdPartyAPI');
 const { normalizeParseResult } = require('./parseResultNormalizer');
 
-const HTTP_DETAIL_BASE_URL = 'https://www.douyin.com/aweme/v1/web/aweme/detail/';
-// 短链缓存只保存短时间内的跳转结果，避免重复请求同一个分享短链。
-const SHORT_URL_CACHE_PREFIX = 'short-url:';
-
-/**
- * 从任意文本中提取第一个 URL，并优先返回抖音相关链接。
- *
- * @param {string} text 用户输入的原始文本
- * @returns {string | null} 提取到的 URL
- */
-function extractUrlFromText(text) {
-  if (!text) return null;
-
-  const urlPattern = /(https?:\/\/[^\s]+)/g;
-  const matches = text.match(urlPattern);
-
-  if (matches && matches.length > 0) {
-    for (const url of matches) {
-      // 优先选取抖音域名，避免文本中存在多个链接时误用其他地址。
-      if (url.includes('douyin.com') || url.includes('v.douyin.com')) {
-        return url;
-      }
-    }
-    // 若没有抖音域名，则退化为返回文本中第一个 URL。
-    return matches[0];
-  }
-  return null;
-}
-
-/**
- * 从抖音不同格式的链接中提取视频或作品 ID。
- *
- * @param {string} url 抖音链接
- * @returns {string | null} 提取到的作品 ID
- */
-function extractVideoId(url) {
-  if (!url) return null;
-
-  try {
-    const parsedUrl = new URL(url);
-    const queryKeys = ['aweme_id', 'video_id', 'item_id', 'item_ids'];
-
-    for (const key of queryKeys) {
-      const value = parsedUrl.searchParams.get(key);
-      if (!value) {
-        continue;
-      }
-
-      const match = value.match(/\d+/);
-      if (match) {
-        return match[0];
-      }
-    }
-
-    const pathMatch = parsedUrl.pathname.match(/\/(?:video|note|share\/video)\/(\d+)/);
-    if (pathMatch && pathMatch[1]) {
-      return pathMatch[1];
-    }
-  } catch (e) {
-    const patterns = [
-      /\/(?:video|note|share\/video)\/(\d+)/,
-      /[?&](?:aweme_id|video_id|item_id|item_ids)=(\d+)/
-    ];
-
-    for (const pattern of patterns) {
-      const match = url.match(pattern);
-      if (match && match[1]) {
-        return match[1];
-      }
-    }
-  }
-
-  return null;
-}
-
-/**
- * 组装 HTTP detail 快速路径请求地址。
- *
- * @param {string} awemeId 作品 ID
- * @returns {string} 可直接请求的详情接口地址
- */
-function buildHttpDetailUrl(awemeId) {
-  const detailUrl = new URL(HTTP_DETAIL_BASE_URL);
-  detailUrl.searchParams.set('aweme_id', awemeId);
-  detailUrl.searchParams.set('aid', '6383');
-  detailUrl.searchParams.set('version_code', '170400');
-  detailUrl.searchParams.set('device_platform', 'webapp');
-  detailUrl.searchParams.set('os', 'windows');
-  detailUrl.searchParams.set('browser_language', 'zh-CN');
-  detailUrl.searchParams.set('browser_platform', 'Win32');
-  detailUrl.searchParams.set('browser_name', 'Chrome');
-  detailUrl.searchParams.set('browser_version', '120.0.0.0');
-  return detailUrl.toString();
-}
+const douyinClient = require('./douyinClient');
+const {
+  resolveShortUrl, shouldResolveShortUrl, extractUrlFromText, extractVideoId,
+  sanitizeUrlForLog, normalizeDouyinPageUrl
+} = douyinClient;
 
 async function tryParseWithHttpDetail(url) {
-  // 默认关闭，只有显式开启时才允许这个快速路径介入主链路。
   if (!config.httpDetail.enabled) {
     return null;
   }
@@ -112,142 +20,21 @@ async function tryParseWithHttpDetail(url) {
   }
 
   try {
-    const response = await axios.get(buildHttpDetailUrl(awemeId), {
-      timeout: config.httpDetail.timeoutMs,
-      responseType: 'json',
-      headers: {
-        Accept: 'application/json, text/plain, */*',
-        Referer: `https://www.douyin.com/video/${awemeId}`,
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36'
-      }
-    });
-
-    const data = response?.data;
-    if (data && data.status_code === 0 && data.aweme_detail) {
-      const result = extractVideoInfo(data);
+    const detail = await douyinClient.getVideoDetail(awemeId);
+    if (detail) {
+      const result = extractVideoInfo({ aweme_detail: detail });
       if (result && (result.videoUrl || result.audioUrl)) {
         result.source = 'http_detail';
         return normalizeParseResult(result);
       }
     }
+    console.log('[parse-route] HTTP detail returned no usable media; falling back to Puppeteer');
   } catch (error) {
     // HTTP 快速路径只做低风险只读尝试，任何失败都交给 Puppeteer 继续解析。
+    console.log('[parse-route] HTTP detail failed; falling back to Puppeteer:', error.message);
   }
 
   return null;
-}
-
-/**
- * 判断输入链接是否需要执行跳转解析。
- *
- * @param {string} url 待判断 URL
- * @returns {boolean} 是否需要解析跳转
- */
-function shouldResolveShortUrl(url) {
-  if (!url || extractVideoId(url)) {
-    return false;
-  }
-
-  try {
-    const hostname = new URL(url).hostname;
-    return hostname === 'v.douyin.com' || hostname.endsWith('.douyin.com');
-  } catch (error) {
-    return false;
-  }
-}
-
-/**
- * 日志中仅保留 URL 定位信息，避免输出签名 query。
- *
- * @param {string} url 原始 URL
- * @returns {string} 脱敏后的 URL
- */
-function sanitizeUrlForLog(url) {
-  try {
-    const parsedUrl = new URL(url);
-    return `${parsedUrl.origin}${parsedUrl.pathname}`;
-  } catch (error) {
-    return '[invalid-url]';
-  }
-}
-
-/**
- * 将跳转后的分享页规范化为更适合 Puppeteer 访问的抖音 Web 视频页。
- *
- * @param {string} url 解析跳转后的页面地址
- * @returns {string} 规范化后的页面地址
- */
-function normalizeDouyinPageUrl(url) {
-  const videoId = extractVideoId(url);
-  if (!videoId) {
-    return url;
-  }
-
-  try {
-    const hostname = new URL(url).hostname;
-    if (hostname === 'www.iesdouyin.com' || hostname === 'iesdouyin.com') {
-      return `https://www.douyin.com/video/${videoId}`;
-    }
-  } catch (error) {
-    return url;
-  }
-
-  return url;
-}
-
-/**
- * 解析抖音短链接的真实跳转地址。
- *
- * @param {string} url 原始短链接
- * @returns {Promise<string>} 最终跳转后的真实地址
- */
-async function resolveShortUrl(url) {
-  if (!shouldResolveShortUrl(url)) {
-    return url;
-  }
-
-  const cacheKey = `${SHORT_URL_CACHE_PREFIX}${url}`;
-  // 同一个短链在短时间内重复解析时，直接复用跳转结果。
-  const cachedUrl = cache.get(cacheKey);
-  if (cachedUrl) {
-    return cachedUrl;
-  }
-
-  try {
-    const response = await axios.head(url, {
-      maxRedirects: 5,
-      timeout: 4000
-    });
-    const resolvedUrl = response.request.res.responseUrl || url;
-    if (resolvedUrl !== url) {
-      cache.set(cacheKey, resolvedUrl, config.shortUrlCacheTTL);
-    }
-    return resolvedUrl;
-  } catch (error) {
-    // 某些服务端会拒绝 HEAD 请求，但仍会在响应头中带上跳转地址。
-    if (error.response && error.response.headers && error.response.headers.location) {
-      const resolvedUrl = error.response.headers.location;
-      if (resolvedUrl !== url) {
-        cache.set(cacheKey, resolvedUrl, config.shortUrlCacheTTL);
-      }
-      return resolvedUrl;
-    }
-
-    try {
-      const response = await axios.get(url, {
-        maxRedirects: 5,
-        timeout: 4000
-      });
-      const resolvedUrl = response.request.res.responseUrl || url;
-      if (resolvedUrl !== url) {
-        cache.set(cacheKey, resolvedUrl, config.shortUrlCacheTTL);
-      }
-      return resolvedUrl;
-    } catch (getError) {
-      console.log('Could not resolve short URL, using original:', sanitizeUrlForLog(url));
-      return url;
-    }
-  }
 }
 
 /**
