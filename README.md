@@ -202,6 +202,45 @@ VITE_PUBLIC_DOWNLOAD_BASE_URL=https://api.example.com
 
 后端运行方式、Linux 系统依赖、PM2 进程管理和 Nginx 示例见 [服务器部署方案](./docs/技术方案.md#五服务器部署方案)。该方案主要覆盖后端，UniApp H5 产物需要单独部署。
 
+### Docker Compose 部署 H5 与后端
+
+仓库提供前后端镜像构建配置和 Compose 编排。前端镜像内使用 Nginx 提供 H5 静态文件，并将 `/api/` 转发给后端容器。需要 Docker Engine 与 Docker Compose v2.24 或更高版本；在仓库根目录执行：
+
+```bash
+test -f backend/.env || cp backend/.env.example backend/.env
+docker compose up --build -d
+```
+
+PowerShell 下可用 `if (!(Test-Path backend/.env)) { Copy-Item backend/.env.example backend/.env }` 创建示例配置，避免覆盖已有配置。
+
+Compose 会构建并运行后端和 H5 镜像。后端监听容器内的 `13000` 端口，前端通过宿主机 `127.0.0.1:18080` 暴露。服务器已有 Nginx 只需将域名请求代理到 `http://127.0.0.1:18080`。
+
+现有 Nginx 的 HTTPS `server` 块中可使用以下配置，证书配置按服务器现状保留：
+
+```nginx
+location / {
+    proxy_pass http://127.0.0.1:18080;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_buffering off;
+    proxy_read_timeout 360s;
+}
+```
+
+抖音浏览器会话和后端临时媒体文件分别保存在 Docker 命名卷中，重建容器不会删除它们。`docker compose down` 会保留命名卷；不要使用 `docker compose down -v`，该命令会删除会话和临时文件。
+
+查看运行状态和日志：
+
+```bash
+docker compose ps
+docker compose logs -f
+```
+
+镜像发布和服务器更新步骤见 [Docker 部署说明](./docs/deployment/docker.md)。小程序仍需单独构建并上传到微信平台。
+
 ## 当前范围与限制
 
 - 抖音解析默认先通过 `douyinClient` 请求作品详情，失败后依次回退到 Puppeteer 和第三方 API。
