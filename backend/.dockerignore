@@ -1,0 +1,10 @@
+.env
+.env.*
+node_modules
+temp
+tests
+docs
+.git
+*.log
+cookies/
+browserData/

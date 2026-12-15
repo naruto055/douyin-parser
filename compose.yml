@@ -1,0 +1,48 @@
+services:
+  backend:
+    image: ghcr.io/naruto055/douyin-parser-backend:${IMAGE_TAG:-latest}
+    build: ./backend
+    restart: unless-stopped
+    env_file:
+      - path: ./backend/.env
+        required: false
+    environment:
+      NODE_ENV: production
+      PORT: 13000
+      DOUYIN_BROWSER_EXECUTABLE_PATH: /usr/bin/chromium
+      DOUYIN_BROWSER_USER_DATA_DIR: /data/douyin-browser
+    ports:
+      - 127.0.0.1:13000:13000
+    volumes:
+      - browser-data:/data/douyin-browser
+      - backend-temp:/app/backend/temp
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - fetch('http://127.0.0.1:13000/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 90s
+
+  frontend:
+    image: ghcr.io/naruto055/douyin-parser-frontend:${IMAGE_TAG:-latest}
+    build:
+      context: ./frontend
+      args:
+        VITE_API_BASE_URL: ${VITE_API_BASE_URL:-}
+        VITE_PUBLIC_DOWNLOAD_BASE_URL: ${VITE_PUBLIC_DOWNLOAD_BASE_URL:-}
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - 127.0.0.1:18080:80
+
+volumes:
+  browser-data:
+    name: douyin-parser-browser-data
+  backend-temp:
+    name: douyin-parser-backend-temp
